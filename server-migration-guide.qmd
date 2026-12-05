@@ -1,0 +1,1099 @@
+---
+title: "Auggie Smith Photography — Server Migration Guide"
+date: today
+format:
+  html:
+    toc: true
+    toc-depth: 2
+    theme: cosmo
+  docx:
+    toc: true
+    toc-depth: 2
+  pdf:
+    toc: true
+    toc-depth: 2
+editor:
+  markdown:
+    wrap: 72
+---
+
+## Overview
+
+This guide moves the Auggie Smith Photography website (static Quarto
+site plus the Shiny CMS) from the old dedicated server to the Kamatera
+Ubuntu server that also hosts Auggie Smith Designs. Once the new server
+has run cleanly for a few days, the old server can be cancelled.
+
+| | Old server | New server |
+|------------------------|------------------------|------------------------|
+| IP address | `195.88.24.117` | `195.88.24.132` |
+| Provider | Dedicated server (to cancel) | Kamatera |
+| Sites | auggie-smith-photography.com | auggie-smith-photography.com and auggie-smith-designs.com |
+| nginx file (photography) | `/etc/nginx/sites-available/auggie-smith` | `/etc/nginx/sites-available/auggie-smith-photography` |
+
+**What lives where on the new server**
+
+| Component | Location | Notes |
+|------------------------|------------------------|------------------------|
+| Photography static site | `/srv/auggie-smith-photography/_site` | Same path as before |
+| Photography CMS | `/srv/auggie-smith-photography/cms` | Shiny Server, `127.0.0.1:3838` |
+| Photos and metadata | `cms/images/`, `cms/data/photos.json` | Copied from the old server |
+| CMS login | `/home/shiny/.Renviron` | `CMS_USER` / `CMS_PASS`, never in git |
+| Designs static site | `/srv/auggie-smith-designs/_site` | Do not touch |
+| Designs order API | `127.0.0.1:8765` | Do not touch |
+
+**The plan in one paragraph.** Lower the DNS TTL a day ahead. Build the
+photography site on the new server next to the designs site, copy the
+photos, CMS data, login and HTTPS certificate across from the old
+server, and test the new server privately with a hosts-file entry while
+the public still uses the old one. At cutover, pause the old CMS, do a
+final copy of any new uploads, then point DNS at the new server. Keep
+the old server for a few days as a fallback, take a final backup, and
+cancel it.
+
+**Conventions used below**
+
+-   Commands marked **old server** run over SSH on `195.88.24.117`.
+-   Commands marked **new server** run over SSH on `195.88.24.132`.
+-   Commands marked **your computer** run on your own Mac/PC.
+-   Replace `you` with your SSH login name on each server.
+
+------------------------------------------------------------------------
+
+## Timeline at a glance
+
+| When | Step | Public impact |
+|------------------------|------------------------|------------------------|
+| 1–2 days before | Step 1 (lower TTL), Step 2 (inventory) | None |
+| Any time before | Steps 3–13 (build and test new server) | None |
+| Cutover (≈30 min) | Steps 14–16 | CMS paused a few minutes; site stays up |
+| Cutover + 1 hour | Step 17 (verify) | None |
+| Cutover + 3–7 days | Steps 18–19 (backup, cancel old server) | None |
+
+------------------------------------------------------------------------
+
+## Step 1 — Lower the DNS TTL (1–2 days ahead)
+
+The TTL (time to live) tells resolvers how long to cache the address of
+the domain. Lowering it ahead of time means that when you switch, the
+world picks up the new IP within minutes instead of hours.
+
+**your computer** — see what the records look like now:
+
+``` bash
+dig auggie-smith-photography.com A +noall +answer
+dig www.auggie-smith-photography.com A +noall +answer
+dig auggie-smith-photography.com AAAA +short   # IPv6, usually empty
+```
+
+The second column of each answer is the current TTL in seconds.
+
+In the DNS control panel for `auggie-smith-photography.com` (the
+registrar or DNS host where the domain's records are managed, for
+example hosting.com → **DNS / Zone Editor**), edit the existing
+records, **keeping the old IP for now**:
+
+| Type | Name / Host | Value | TTL |
+|------|-------------|-------|-----|
+| A | `@` | `195.88.24.117` (unchanged) | 300 |
+| A | `www` | `195.88.24.117` (unchanged) | 300 |
+
+If `www` is a `CNAME` to the bare domain instead of an `A` record, that
+is fine: leave it as a CNAME and only lower its TTL.
+
+Wait at least as long as the **old** TTL (often 1–24 hours) before the
+cutover, so every cache has picked up the new short TTL.
+
+------------------------------------------------------------------------
+
+## Step 2 — Take an inventory of the old server
+
+**old server** — record versions and anything set up by hand, so the
+new server matches:
+
+``` bash
+# Versions to match on the new server
+R --version | head -1
+quarto --version
+dpkg -l shiny-server | tail -1
+lsb_release -ds
+
+# Installed R packages the CMS might need
+Rscript -e 'ip <- installed.packages()[, "Package"]; cat(sort(ip), sep = "\n")' \
+  > ~/r-packages.txt
+
+# Shiny Server and nginx configuration
+cat /etc/shiny-server/shiny-server.conf
+ls -l /etc/nginx/sites-enabled/
+cat /etc/nginx/sites-available/auggie-smith
+
+# Where the CMS login is set (if it was ever changed from the default)
+sudo ls -la /home/shiny/ 2>/dev/null
+sudo cat /home/shiny/.Renviron 2>/dev/null
+sudo cat /srv/auggie-smith-photography/cms/.Renviron 2>/dev/null
+grep -i cms_ /etc/environment 2>/dev/null
+
+# Scheduled jobs, if any
+crontab -l 2>/dev/null
+sudo crontab -l 2>/dev/null
+sudo crontab -u shiny -l 2>/dev/null
+
+# Changes the CMS made that are not in git
+cd /srv/auggie-smith-photography
+sudo git status --short | head -50
+sudo git log -1 --oneline
+
+# How much data there is to copy
+sudo du -sh /srv/auggie-smith-photography/cms/images
+ls -l /srv/auggie-smith-photography/cms/data/photos.json
+```
+
+Notes:
+
+-   `git status` will most likely list new or changed files under
+    `cms/images/` and `cms/data/photos.json`. These are photos uploaded
+    through the CMS that were never committed to GitHub. They are the
+    reason for the copy steps below: **the GitHub copy of the repository
+    is not a complete backup of the site's photos.**
+-   If `crontab` shows anything, recreate it on the new server.
+-   Save the output somewhere (copy and paste into a text file) — you
+    will want it if something looks different later.
+
+------------------------------------------------------------------------
+
+## Step 3 — Check memory and disk on the new server
+
+The new server runs both sites, the designs order API (R/plumber) and
+Shiny Server (R). Quarto renders triggered by **Publish Site** in the
+CMS also use memory for a short time.
+
+**new server**:
+
+``` bash
+free -h
+df -h /
+nproc
+swapon --show
+```
+
+Guidelines:
+
+-   **2 GB RAM or more** is comfortable for both sites.
+-   With **1 GB**, add a swap file so a Quarto render cannot crash the R
+    processes:
+
+``` bash
+sudo fallocate -l 2G /swapfile
+sudo chmod 600 /swapfile
+sudo mkswap /swapfile
+sudo swapon /swapfile
+echo '/swapfile none swap sw 0 0' | sudo tee -a /etc/fstab
+free -h      # "Swap:" should now show 2.0Gi
+```
+
+-   Make sure free disk space is at least **3×** the size of
+    `cms/images` from Step 2 (photos, rendered copies in `_site`, and
+    room to grow).
+
+If memory is tight you can resize the server in the Kamatera console
+(it needs a short reboot), ideally before the cutover.
+
+------------------------------------------------------------------------
+
+## Step 4 — Install R, system libraries and Quarto
+
+Skip anything that is already installed for the designs site. Check
+first:
+
+``` bash
+R --version | head -1
+quarto --version
+nginx -v
+certbot --version
+```
+
+**new server** — R (if missing):
+
+``` bash
+sudo apt update && sudo apt upgrade -y
+sudo apt install -y git software-properties-common dirmngr wget
+
+wget -qO- https://cloud.r-project.org/bin/linux/ubuntu/marutter_pubkey.asc \
+  | sudo gpg --dearmor -o /usr/share/keyrings/r-project.gpg
+
+echo "deb [signed-by=/usr/share/keyrings/r-project.gpg] \
+  https://cloud.r-project.org/bin/linux/ubuntu $(lsb_release -cs)-cran40/" \
+  | sudo tee /etc/apt/sources.list.d/r-project.list
+
+sudo apt update
+sudo apt install -y r-base r-base-dev
+```
+
+System libraries used by the R packages and image handling:
+
+``` bash
+sudo apt install -y build-essential libcurl4-openssl-dev libssl-dev \
+  libxml2-dev libfontconfig1-dev libharfbuzz-dev libfribidi-dev \
+  libfreetype6-dev libpng-dev libtiff5-dev libjpeg-dev libuv1-dev \
+  rsync gdebi-core
+```
+
+Quarto (if missing). Use the **same version** the old server reported
+in Step 2 unless you have a reason to upgrade. Confirm the architecture
+with `uname -m` (`x86_64` → `amd64`, `aarch64` → `arm64`):
+
+``` bash
+QUARTO_VERSION=1.9.37     # match the old server
+wget -P /tmp \
+  https://github.com/quarto-dev/quarto-cli/releases/download/v${QUARTO_VERSION}/quarto-${QUARTO_VERSION}-linux-amd64.deb
+sudo gdebi -n /tmp/quarto-${QUARTO_VERSION}-linux-amd64.deb
+quarto --version
+which quarto      # the CMS looks on PATH, then /usr/local/bin/quarto
+```
+
+nginx and certbot (if missing):
+
+``` bash
+sudo apt install -y nginx certbot python3-certbot-nginx
+```
+
+------------------------------------------------------------------------
+
+## Step 5 — Install Shiny Server and the CMS's R packages
+
+Check the latest Ubuntu installer at
+<https://posit.co/download/shiny-server/> (or match the old server's
+version from Step 2).
+
+**new server**:
+
+``` bash
+wget -P /tmp \
+  https://download3.rstudio.org/ubuntu-18.04/x86_64/shiny-server-1.5.22.1017-amd64.deb
+sudo gdebi -n /tmp/shiny-server-1.5.22.1017-amd64.deb
+sudo systemctl status shiny-server --no-pager
+```
+
+Installing Shiny Server creates the `shiny` system user. R packages are
+installed site-wide with `sudo` so both the `shiny` user and the designs
+API can load them:
+
+``` bash
+sudo R -e "install.packages(
+  c('shiny', 'bslib', 'jsonlite', 'DT', 'htmltools', 'rmarkdown', 'knitr'),
+  repos = 'https://cloud.r-project.org'
+)"
+```
+
+Compare with `~/r-packages.txt` from Step 2 and install anything else
+the old server had that the CMS or `portfolio.qmd` loads.
+
+------------------------------------------------------------------------
+
+## Step 6 — Keep Shiny Server off the public internet
+
+Shiny Server listens on port 3838. nginx reaches it on `127.0.0.1`, so
+nothing outside the server should ever be able to connect to 3838
+directly (that would bypass HTTPS).
+
+The designs order API already uses port **8765**, so the two do not
+clash. Confirm nothing else is on 3838 before Shiny Server starts using
+it:
+
+``` bash
+sudo ss -tlnp | grep -E ':3838|:8765'
+grep -h API_PORT /etc/auggie-smith-designs/designs-api.env 2>/dev/null
+```
+
+Expected: `8765` belongs to `Rscript` (the designs API) and `3838` to
+`shiny-server`. If the designs API was ever set to 3838, change
+`API_PORT` in its env file and the `proxy_pass` port in the designs
+nginx file to 8765 and restart it before going on.
+
+**Firewall (ufw).** Allow SSH *before* enabling ufw, or you will lock
+yourself out:
+
+``` bash
+sudo ufw status verbose
+
+sudo ufw allow OpenSSH
+sudo ufw allow 'Nginx Full'          # ports 80 and 443
+sudo ufw deny 3838/tcp               # Shiny Server: localhost only
+sudo ufw deny 8765/tcp               # designs API: localhost only
+sudo ufw enable                      # answer y; skip if already active
+sudo ufw status numbered
+```
+
+If Kamatera's cloud firewall is turned on for this server, it should
+allow only TCP 22, 80 and 443 (Kamatera console → server →
+Network/Firewall).
+
+Shiny Server is also bound to `127.0.0.1` in Step 9, so port 3838 stays
+private even if the firewall is ever turned off.
+
+------------------------------------------------------------------------
+
+## Step 7 — Clone the repository
+
+**new server**:
+
+``` bash
+sudo git clone https://github.com/justenvirons/auggie-smith-photography.git \
+  /srv/auggie-smith-photography
+```
+
+Do not render yet. The photos from the old server come first.
+
+------------------------------------------------------------------------
+
+## Step 8 — Copy photos, CMS data, login and certificate from the old server
+
+The copies below pull from the old server to the new one. The simplest
+way is to SSH into the new server **with agent forwarding**, so the new
+server can use your SSH key to reach the old one:
+
+**your computer**:
+
+``` bash
+ssh -A you@195.88.24.132
+```
+
+**new server** — confirm you can reach the old server:
+
+``` bash
+OLD=you@195.88.24.117
+ssh $OLD 'hostname && ls /srv/auggie-smith-photography/cms'
+```
+
+### 8a — Photos and `photos.json`
+
+``` bash
+OLD=you@195.88.24.117
+APP=/srv/auggie-smith-photography
+
+# Dry run first: shows what would be copied, changes nothing
+sudo --preserve-env=SSH_AUTH_SOCK rsync -avzn --delete \
+  -e "ssh -o StrictHostKeyChecking=accept-new" \
+  --rsync-path="sudo rsync" \
+  $OLD:$APP/cms/images/ $APP/cms/images/
+
+# Real copy
+sudo --preserve-env=SSH_AUTH_SOCK rsync -avz --delete \
+  --rsync-path="sudo rsync" \
+  $OLD:$APP/cms/images/ $APP/cms/images/
+
+sudo --preserve-env=SSH_AUTH_SOCK rsync -avz \
+  --rsync-path="sudo rsync" \
+  $OLD:$APP/cms/data/ $APP/cms/data/
+```
+
+Notes:
+
+-   `--preserve-env=SSH_AUTH_SOCK` lets `sudo rsync` (running as root
+    on the new server) use your forwarded SSH key. If it still asks for
+    a password or says *Permission denied*, use the fallback below.
+-   `--rsync-path="sudo rsync"` reads the files as root on the old
+    server. If your account there needs a password for `sudo`, use the
+    fallback.
+-   `--delete` makes the new folder an exact copy (photos deleted in
+    the CMS stay deleted). The trailing `/` on both paths matters.
+
+**Fallback (archive and copy)** — works whatever the sudo setup:
+
+``` bash
+# old server
+sudo tar czf /tmp/photography-data.tgz \
+  -C /srv/auggie-smith-photography cms/images cms/data
+sudo chown $USER /tmp/photography-data.tgz
+
+# new server
+scp you@195.88.24.117:/tmp/photography-data.tgz /tmp/
+sudo tar xzf /tmp/photography-data.tgz -C /srv/auggie-smith-photography
+```
+
+Check the counts match on both servers:
+
+``` bash
+sudo find /srv/auggie-smith-photography/cms/images -type f | wc -l
+sudo md5sum /srv/auggie-smith-photography/cms/data/photos.json
+```
+
+### 8b — Anything else not in git
+
+Check `git status` output from Step 2 for files outside `cms/images`
+and `cms/data` (for example a local `.Renviron`). Copy those the same
+way. Files the repository ignores (`_site/`, `_freeze/`, `.quarto/`)
+do **not** need copying; they are rebuilt by the render.
+
+### 8c — HTTPS certificate (recommended: copy it)
+
+Copying the existing Let's Encrypt certificate lets the new server
+serve HTTPS **before** DNS moves, so you can test it fully in Step 12
+and there is no window without HTTPS at cutover.
+
+> **Do not copy the whole `/etc/letsencrypt` folder.** The new server
+> already has (or will have) the designs certificate in there, and
+> overwriting it would break auggie-smith-designs.com. Copy only the
+> photography certificate's three pieces.
+
+**old server**:
+
+``` bash
+sudo ls /etc/letsencrypt/live/      # note the exact folder name
+D=auggie-smith-photography.com      # use the name shown above
+
+sudo tar czf /tmp/le-photography.tgz -C /etc/letsencrypt \
+  live/$D archive/$D renewal/$D.conf \
+  options-ssl-nginx.conf ssl-dhparams.pem
+sudo chown $USER /tmp/le-photography.tgz
+```
+
+**new server**:
+
+``` bash
+scp you@195.88.24.117:/tmp/le-photography.tgz /tmp/
+
+# Keep the designs server's own copies of the shared files if they exist
+sudo mkdir -p /etc/letsencrypt
+cd /etc/letsencrypt
+sudo tar xzf /tmp/le-photography.tgz --skip-old-files
+
+sudo ls -l /etc/letsencrypt/live/auggie-smith-photography.com/
+# expect cert.pem chain.pem fullchain.pem privkey.pem as symlinks
+# pointing into ../../archive/auggie-smith-photography.com/
+
+sudo certbot certificates          # lists both domains if designs is set up
+```
+
+`tar` keeps the `live/` symlinks intact, which certbot needs for renewal.
+Delete the archive from `/tmp` on both servers once it is unpacked:
+
+``` bash
+sudo rm /tmp/le-photography.tgz    # run on both servers
+```
+
+Renewal on the new server will only succeed once DNS points to it (Step
+15). The copied certificate is valid for up to 90 days, so there is
+plenty of time; you test renewal in Step 17.
+
+**Alternative: issue a fresh certificate after the DNS switch.** If you
+would rather not copy keys between servers, skip 8c, use the HTTP-only
+nginx block shown at the end of Step 10 for now, and run certbot in
+Step 15 after DNS has moved. The site will be HTTP-only for the few
+minutes between the switch and the certbot run, and you can only test
+over HTTP in Step 12.
+
+------------------------------------------------------------------------
+
+## Step 9 — Permissions, CMS login and Shiny Server
+
+### 9a — Ownership
+
+The `shiny` user runs the CMS, writes uploads and re-renders the site,
+so it must own the project folder:
+
+``` bash
+sudo chown -R shiny:shiny /srv/auggie-smith-photography
+```
+
+Because git refuses to work in a folder owned by another user, tell it
+this folder is safe (only needed when you run `git pull` as yourself):
+
+``` bash
+sudo git config --system --add safe.directory /srv/auggie-smith-photography
+```
+
+### 9b — CMS username and password
+
+The CMS reads `CMS_USER` and `CMS_PASS` from the environment and falls
+back to the defaults in `cms/app.R` (`admin` / `auggie2026`), which are
+public in the GitHub repository. **Set your own values on the new
+server.** Shiny Server does not pass system environment variables to
+apps, but R reads `~/.Renviron` for the user it runs as.
+
+If Step 2 found an existing `.Renviron` with the current login, reuse
+those values. Otherwise pick a new username and a long password:
+
+``` bash
+sudo -u shiny bash -c 'cat > /home/shiny/.Renviron' <<'EOF'
+CMS_USER=auggie
+CMS_PASS=replace-with-a-long-random-password
+EOF
+sudo chown shiny:shiny /home/shiny/.Renviron
+sudo chmod 600 /home/shiny/.Renviron
+```
+
+Tip: `openssl rand -base64 18` prints a good random password.
+
+Keep this file **out of the project folder and out of git**.
+(`.Renviron` is already in `.gitignore`, but the home folder is safer
+because nginx never serves it.)
+
+If `/home/shiny` does not exist:
+
+``` bash
+sudo mkdir -p /home/shiny
+sudo chown shiny:shiny /home/shiny
+sudo usermod -d /home/shiny shiny
+```
+
+### 9c — Shiny Server configuration
+
+``` bash
+sudo cp /etc/shiny-server/shiny-server.conf \
+        /etc/shiny-server/shiny-server.conf.orig
+sudo nano /etc/shiny-server/shiny-server.conf
+```
+
+Replace the contents with:
+
+``` nginx
+run_as shiny;
+
+server {
+  # localhost only: nginx is the public entry point
+  listen 3838 127.0.0.1;
+
+  location /cms {
+    app_dir /srv/auggie-smith-photography/cms;
+    log_dir /var/log/shiny-server;
+  }
+}
+```
+
+This also removes the sample apps that Shiny Server installs by default.
+
+``` bash
+sudo systemctl enable shiny-server
+sudo systemctl restart shiny-server
+sudo systemctl status shiny-server --no-pager
+
+sudo ss -tlnp | grep 3838
+# expect 127.0.0.1:3838, NOT 0.0.0.0:3838 or *:3838
+
+curl -sI http://127.0.0.1:3838/cms/ | head -1     # expect HTTP/1.1 200 OK
+```
+
+### 9d — First render
+
+``` bash
+cd /srv/auggie-smith-photography
+sudo -u shiny quarto render 2>&1 | tee /tmp/render.log
+ls _site | head
+ls _site/cms/images | head     # the photos are copied into the site
+```
+
+If the render fails, read `/tmp/render.log`. The most common cause is
+an R package that was on the old server but not yet on the new one
+(Step 5).
+
+------------------------------------------------------------------------
+
+## Step 10 — nginx server block (named `auggie-smith-photography`)
+
+On the old server the file was called `auggie-smith`. On the new server
+it gets the clearer name `auggie-smith-photography`, next to
+`auggie-smith-designs`.
+
+**new server** — look at what is enabled already:
+
+``` bash
+ls -l /etc/nginx/sites-enabled/
+```
+
+-   **Leave `auggie-smith-designs` exactly as it is.**
+-   If a file called `auggie-smith` exists from an earlier attempt,
+    remove the enabled link (`sudo rm /etc/nginx/sites-enabled/auggie-smith`)
+    so the domain is not defined twice.
+-   Only remove `default` **if it is present**:
+
+``` bash
+[ -e /etc/nginx/sites-enabled/default ] && sudo rm /etc/nginx/sites-enabled/default
+```
+
+Create the photography block:
+
+``` bash
+sudo nano /etc/nginx/sites-available/auggie-smith-photography
+```
+
+``` nginx
+# Auggie Smith Photography: static Quarto site + Shiny CMS at /cms
+# Shares this server with auggie-smith-designs (its own file).
+
+server {
+    listen 80;
+    listen [::]:80;
+    server_name auggie-smith-photography.com www.auggie-smith-photography.com;
+
+    # Let's Encrypt renewals
+    location /.well-known/acme-challenge/ {
+        root /var/www/html;
+    }
+
+    location / {
+        return 301 https://$host$request_uri;
+    }
+}
+
+server {
+    listen 443 ssl;
+    listen [::]:443 ssl;
+    http2 on;
+    server_name auggie-smith-photography.com www.auggie-smith-photography.com;
+
+    ssl_certificate     /etc/letsencrypt/live/auggie-smith-photography.com/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/auggie-smith-photography.com/privkey.pem;
+    include             /etc/letsencrypt/options-ssl-nginx.conf;
+    ssl_dhparam         /etc/letsencrypt/ssl-dhparams.pem;
+
+    root  /srv/auggie-smith-photography/_site;
+    index index.html;
+
+    # Large photo uploads through the CMS
+    client_max_body_size 50m;
+
+    # Serve uploaded images as static files
+    location /cms/images/ {
+        try_files $uri =404;
+    }
+
+    # Proxy CMS app to Shiny Server (localhost only)
+    location /cms {
+        proxy_pass http://127.0.0.1:3838/cms;
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection "upgrade";
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_read_timeout 20d;
+        proxy_buffering off;
+    }
+
+    # Serve static site
+    location / {
+        try_files $uri $uri/ =404;
+    }
+}
+```
+
+Notes:
+
+-   `http2 on;` needs nginx 1.25.1 or newer. On older nginx
+    (`nginx -v`), delete that line and write `listen 443 ssl http2;`
+    instead.
+-   Compare with the old server's `/etc/nginx/sites-available/auggie-smith`
+    from Step 2 and carry over anything extra it had (for example a
+    `client_max_body_size` value, or certbot-managed redirect blocks).
+-   If the old server's IPv6 (`AAAA`) check in Step 1 was empty, the
+    `[::]` lines are harmless.
+
+Enable, test, reload:
+
+``` bash
+sudo ln -s /etc/nginx/sites-available/auggie-smith-photography \
+           /etc/nginx/sites-enabled/auggie-smith-photography
+
+sudo nginx -t
+sudo systemctl reload nginx
+```
+
+`nginx -t` must say *syntax is ok* and *test is successful*. If it
+complains about a duplicate `server_name` or a conflicting
+`default_server`, check `sites-enabled/` for a leftover file.
+
+Make sure the designs site still answers:
+
+``` bash
+curl -sI -H 'Host: auggie-smith-designs.com' http://127.0.0.1/ | head -3
+```
+
+**HTTP-only block (only if you skipped copying the certificate in 8c).**
+Use this temporarily instead of the two blocks above; certbot adds the
+HTTPS parts in Step 15:
+
+``` nginx
+server {
+    listen 80;
+    listen [::]:80;
+    server_name auggie-smith-photography.com www.auggie-smith-photography.com;
+
+    root  /srv/auggie-smith-photography/_site;
+    index index.html;
+    client_max_body_size 50m;
+
+    location /cms/images/ { try_files $uri =404; }
+
+    location /cms {
+        proxy_pass http://127.0.0.1:3838/cms;
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection "upgrade";
+        proxy_set_header Host $host;
+        proxy_read_timeout 20d;
+        proxy_buffering off;
+    }
+
+    location / { try_files $uri $uri/ =404; }
+}
+```
+
+------------------------------------------------------------------------
+
+## Step 11 — Automatic security updates
+
+Same as the old server (see *Automatic Security Updates* in
+`server-setup-guide.qmd`). Skip if already set up for the designs site:
+
+``` bash
+sudo apt install -y unattended-upgrades
+sudo dpkg-reconfigure --priority=low unattended-upgrades
+sudo systemctl status unattended-upgrades --no-pager
+```
+
+------------------------------------------------------------------------
+
+## Step 12 — Test the new server privately (hosts file)
+
+A hosts-file entry makes **only your computer** use the new server for
+the photography domain, while everyone else still goes to the old one.
+
+**your computer** — quick check without changing anything:
+
+``` bash
+curl -sI --resolve auggie-smith-photography.com:443:195.88.24.132 \
+  https://auggie-smith-photography.com/ | head -1        # HTTP/2 200
+
+curl -sI --resolve auggie-smith-photography.com:443:195.88.24.132 \
+  https://auggie-smith-photography.com/cms/ | head -1    # HTTP/2 200
+
+curl -sI http://195.88.24.132:3838/cms/ --max-time 5     # must time out / fail
+```
+
+Then add the hosts entry to test in a browser.
+
+**Mac / Linux**:
+
+``` bash
+sudo nano /etc/hosts
+```
+
+**Windows**: open Notepad *as administrator* and edit
+`C:\Windows\System32\drivers\etc\hosts`.
+
+Add this line at the end:
+
+```
+195.88.24.132  auggie-smith-photography.com www.auggie-smith-photography.com
+```
+
+Flush the DNS cache:
+
+``` bash
+# Mac
+sudo dscacheutil -flushcache; sudo killall -HUP mDNSResponder
+# Windows (Command Prompt as administrator)
+ipconfig /flushdns
+```
+
+Open a **private/incognito** browser window and check:
+
+-   [ ] `https://auggie-smith-photography.com` loads with a valid padlock
+-   [ ] Every portfolio category shows the right photos (compare with
+    what the old site shows from a phone on mobile data)
+-   [ ] `https://www.auggie-smith-photography.com` works too
+-   [ ] `http://…` redirects to `https://…`
+-   [ ] `/cms` shows the login screen; the **new** password from 9b works
+    and the default `admin` / `auggie2026` does **not**
+-   [ ] Upload a test photo, click **Publish Site**, and see it on the
+    portfolio page; then delete it in the CMS and publish again
+-   [ ] `https://auggie-smith-designs.com` still works (it is not in the
+    hosts file, but test it anyway)
+
+To confirm you really are hitting the new server, on **new server**:
+
+``` bash
+sudo tail -f /var/log/nginx/access.log
+```
+
+**Remove the hosts line when finished** (and flush the cache again).
+Otherwise your computer keeps using the new server and you cannot see
+what the public sees during cutover.
+
+------------------------------------------------------------------------
+
+## Step 13 — Pre-cutover checklist
+
+-   [ ] Step 1 TTL change was made long enough ago (at least the old TTL)
+-   [ ] Every item in Step 12 passed
+-   [ ] Auggie knows the new CMS password and not to upload during the
+    cutover window
+-   [ ] You have the DNS control panel open and logged in
+
+------------------------------------------------------------------------
+
+## Step 14 — Cutover: freeze the old CMS and copy the last uploads
+
+Pick a quiet time. The public site stays up throughout; only the CMS is
+paused for a few minutes.
+
+**old server** — stop the CMS so nothing new is uploaded there:
+
+``` bash
+sudo systemctl stop shiny-server
+```
+
+The old static site keeps serving visitors whose DNS has not switched
+yet. `/cms` on the old server now shows an nginx 502 error, which is
+expected.
+
+**new server** (connected with `ssh -A`) — final copy of anything
+uploaded since Step 8:
+
+``` bash
+OLD=you@195.88.24.117
+APP=/srv/auggie-smith-photography
+
+sudo --preserve-env=SSH_AUTH_SOCK rsync -avz --delete --rsync-path="sudo rsync" \
+  $OLD:$APP/cms/images/ $APP/cms/images/
+sudo --preserve-env=SSH_AUTH_SOCK rsync -avz --rsync-path="sudo rsync" \
+  $OLD:$APP/cms/data/ $APP/cms/data/
+```
+
+(Or repeat the tar fallback from 8a.) Then fix ownership and re-render
+so the new server has the latest photos:
+
+``` bash
+sudo chown -R shiny:shiny $APP
+cd $APP
+sudo -u shiny quarto render 2>&1 | tail -5
+```
+
+Check the counts match the old server:
+
+``` bash
+sudo find $APP/cms/images -type f | wc -l           # run on both
+sudo md5sum $APP/cms/data/photos.json               # run on both
+```
+
+------------------------------------------------------------------------
+
+## Step 15 — Cutover: switch DNS
+
+In the DNS control panel for `auggie-smith-photography.com`:
+
+| Type | Name / Host | Value | TTL |
+|------|-------------|-------|-----|
+| A | `@` | `195.88.24.132` | 300 |
+| A | `www` | `195.88.24.132` | 300 |
+
+-   If `www` is a CNAME to the bare domain, leave it; changing `@` is
+    enough.
+-   Delete any `AAAA` record that points to the old server.
+-   Leave `MX`, `TXT` and other records alone (email etc.).
+
+**your computer** — watch it change:
+
+``` bash
+dig +short auggie-smith-photography.com @1.1.1.1
+dig +short www.auggie-smith-photography.com @8.8.8.8
+# both should print 195.88.24.132 within a few minutes
+```
+
+**Only if you skipped copying the certificate (8c):** once both names
+resolve to `195.88.24.132`, issue the certificate on the new server:
+
+``` bash
+sudo certbot --nginx \
+  -d auggie-smith-photography.com \
+  -d www.auggie-smith-photography.com
+sudo nginx -t && sudo systemctl reload nginx
+```
+
+------------------------------------------------------------------------
+
+## Step 16 — Close the old server's CMS (optional)
+
+While DNS caches expire, a few visitors may still reach the old server.
+The static pages there are fine (same photos as of Step 14). To make
+sure nobody tries to use the old CMS, replace it with a short notice.
+This only affects people whose DNS still points at the old server:
+
+**old server**:
+
+``` bash
+sudo nano /etc/nginx/sites-available/auggie-smith
+```
+
+Replace the `location /cms { … }` block with:
+
+``` nginx
+    location /cms {
+        return 503 "The CMS has moved. Please try again in a few minutes.\n";
+    }
+```
+
+``` bash
+sudo nginx -t && sudo systemctl reload nginx
+```
+
+------------------------------------------------------------------------
+
+## Step 17 — Verify after the switch
+
+Wait until `dig` from Step 15 shows the new IP, then **from a device
+without the hosts entry** (for example a phone on mobile data):
+
+| Check | Expected |
+|------------------------------------|------------------------------|
+| `https://auggie-smith-photography.com` | Portfolio site, valid padlock |
+| `https://www.auggie-smith-photography.com` | Same site |
+| `http://auggie-smith-photography.com` | Redirects to https |
+| `https://auggie-smith-photography.com/cms` | CMS login, new password works |
+| `https://auggie-smith-designs.com` | Designs shop, unaffected |
+
+**new server**:
+
+``` bash
+# Visitors are arriving here now
+sudo tail -n 20 /var/log/nginx/access.log
+
+# Certificate renewal works from this server
+sudo certbot renew --dry-run
+
+# Renewal timer is active
+systemctl list-timers | grep -i certbot
+
+# Services are enabled to start after a reboot
+systemctl is-enabled nginx shiny-server
+systemctl is-enabled designs-api 2>/dev/null
+
+# Nothing but nginx and SSH is reachable from outside
+sudo ss -tlnp
+sudo ufw status
+```
+
+In `ss -tlnp`, only `:22`, `:80` and `:443` should be on `0.0.0.0` /
+`[::]`. Shiny (`3838`) and the designs API (`8765`) must be on
+`127.0.0.1`.
+
+Finally, ask Auggie to log in at `/cms`, upload one real photo and click
+**Publish Site**.
+
+**Optional reboot test** (in a quiet moment): `sudo reboot`, wait a
+minute, and repeat the table above. This proves everything starts by
+itself.
+
+------------------------------------------------------------------------
+
+## Step 18 — Keep the old server for a few days, then take a final backup
+
+Leave `195.88.24.117` running for **3–7 days** in case something was
+missed. During that time, watch its access log shrink to nothing:
+
+**old server**:
+
+``` bash
+sudo tail -n 20 /var/log/nginx/access.log
+```
+
+If something goes badly wrong on the new server during this window,
+roll back by setting the DNS `A` records back to `195.88.24.117` and
+running `sudo systemctl start shiny-server` on the old server. (Copy any
+photos uploaded on the new server back first.)
+
+When you are ready to cancel, take a final backup of everything that
+was on the old server and is not in git:
+
+**old server**:
+
+``` bash
+sudo tar czf /tmp/old-server-final-backup-$(date +%F).tgz \
+  /srv/auggie-smith-photography \
+  /etc/nginx \
+  /etc/shiny-server \
+  /etc/letsencrypt \
+  /home/shiny/.Renviron \
+  2>/dev/null
+sudo chown $USER /tmp/old-server-final-backup-*.tgz
+ls -lh /tmp/old-server-final-backup-*.tgz
+```
+
+**your computer** — download it and keep it somewhere safe (it contains
+the certificate private key and CMS password, so not in a shared or
+public folder):
+
+``` bash
+scp you@195.88.24.117:/tmp/old-server-final-backup-*.tgz ~/Backups/
+tar tzf ~/Backups/old-server-final-backup-*.tgz | head   # check it opens
+```
+
+It is also worth taking a backup of the photos from the **new** server
+at the same time, since GitHub does not hold the CMS uploads:
+
+``` bash
+ssh you@195.88.24.132 \
+  'sudo tar czf - -C /srv/auggie-smith-photography cms/images cms/data' \
+  > ~/Backups/photography-photos-$(date +%F).tgz
+```
+
+------------------------------------------------------------------------
+
+## Step 19 — Cancel the old server
+
+Before cancelling, confirm:
+
+-   [ ] DNS for `@` and `www` shows `195.88.24.132` from several
+    resolvers (`@1.1.1.1`, `@8.8.8.8`)
+-   [ ] The old server's nginx access log has had no real visitors for a
+    day or more
+-   [ ] The final backup from Step 18 is downloaded and opens
+-   [ ] `sudo certbot renew --dry-run` succeeds on the new server
+-   [ ] No other domains, email, or cron jobs on the old server are
+    still needed (Step 2 inventory)
+
+Then cancel the dedicated server with its provider. Once it is gone,
+you can raise the DNS TTL back to a longer value (for example 3600) if
+you like.
+
+------------------------------------------------------------------------
+
+## Afterwards — updating site code on the new server
+
+Same as before, now on `195.88.24.132`:
+
+``` bash
+cd /srv/auggie-smith-photography
+sudo -u shiny git pull
+sudo rm -rf _freeze .quarto
+sudo -u shiny quarto render 2>&1 | tee /tmp/render.log
+```
+
+`git pull` can stop with a conflict if the CMS changed
+`cms/data/photos.json` on the server and the same file also changed on
+GitHub. If that happens, keep the server's copy (it reflects the real
+uploads):
+
+``` bash
+cd /srv/auggie-smith-photography
+sudo -u shiny cp cms/data/photos.json /tmp/photos.json.server
+sudo -u shiny git stash
+sudo -u shiny git pull
+sudo -u shiny cp /tmp/photos.json.server cms/data/photos.json
+sudo -u shiny git stash drop
+sudo -u shiny quarto render
+```
+
+## Troubleshooting
+
+| Symptom | Likely cause and fix |
+|------------------------------|------------------------------------|
+| `/cms` shows 502 Bad Gateway | Shiny Server is down: `sudo systemctl restart shiny-server`, then `sudo ls -t /var/log/shiny-server/ \| head` and read the newest log |
+| CMS login rejects the new password | `.Renviron` not read: check `/home/shiny/.Renviron` exists, is owned by `shiny`, then restart Shiny Server |
+| Upload fails for large photos | Raise `client_max_body_size` in the nginx block, reload nginx |
+| **Publish Site** fails | Run `sudo -u shiny quarto render` by hand and read the error; usually a missing R package or folder owned by root (`chown -R shiny:shiny`) |
+| Photos missing on the portfolio page | Files missing in `cms/images` or `photos.json` out of date: repeat the rsync from Step 14 and re-render |
+| Browser shows the designs site on the photography domain | Photography block not enabled or `server_name` typo: `ls -l /etc/nginx/sites-enabled/`, `sudo nginx -t` |
+| Certificate warning | Certificate not copied/issued: `sudo certbot certificates`; reissue with certbot (Step 15) |
+| `certbot renew --dry-run` fails | DNS not yet pointing at the new server, or port 80 blocked in ufw/Kamatera firewall |

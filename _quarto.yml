@@ -6,6 +6,7 @@ project:
   render:
     - "*.qmd"
     - "!server-setup-guide.qmd"
+    - "!server-migration-guide.qmd"
 
 website:
   title: "Auggie Smith Photography"

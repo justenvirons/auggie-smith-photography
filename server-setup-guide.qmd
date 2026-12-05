@@ -114,12 +114,21 @@ sudo systemctl status shiny-server
 
 ## Step 6 — Install Required R Packages
 
+The `magick` package (used to resize large uploads) needs the ImageMagick
+development library first:
+
+``` bash
+sudo apt install -y libmagick++-dev
+```
+
 ``` bash
 sudo R -e "install.packages(
-  c('shiny', 'bslib', 'jsonlite', 'DT', 'htmltools', 'tools'),
+  c('shiny', 'bslib', 'jsonlite', 'DT', 'htmltools', 'tools', 'magick'),
   repos = 'https://cloud.r-project.org'
 )"
 ```
+
+Without `magick` the CMS still works, but saves large photos as they are.
 
 ------------------------------------------------------------------------
 
@@ -227,6 +236,8 @@ server {
 
     # Proxy CMS app to Shiny Server
     location /cms {
+        # Must be at least MAX_UPLOAD_MB in cms/app.R (nginx's default is 1 MB)
+        client_max_body_size 50M;
         proxy_pass http://127.0.0.1:3838/cms;
         proxy_http_version 1.1;
         proxy_set_header Upgrade $http_upgrade;

@@ -1,0 +1,31 @@
+# Deploy auggie-smith-photography.com after every push to main.
+# SSHes into the server as the restricted "deploy" user. This key can only run
+# /usr/local/sbin/deploy-auggie-smith-photography (pull, render), no matter what
+# command is sent. The server keeps the CMS's photos.json and uploaded photos.
+# Needs repo secret DEPLOY_SSH_KEY.
+name: Deploy to server
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: deploy-production
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Deploy over SSH
+        env:
+          DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+        run: |
+          install -m 700 -d ~/.ssh
+          printf '%s\n' "$DEPLOY_SSH_KEY" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+          echo '195.88.24.132 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIPbQ7v3wK8bM62wmCGgo6RvsgIM2ltBd7IxPysFa1qKQ' > ~/.ssh/known_hosts
+          ssh -i ~/.ssh/deploy_key -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes \
+            deploy@195.88.24.132 deploy

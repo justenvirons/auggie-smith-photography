@@ -58,3 +58,8 @@ rsconnect/
 
 /.quarto/
 **/*.quarto_ipynb
+
+# CMS content: rewritten on the server by the CMS and kept across deploys
+cms/data/photos.json
+cms/images/*/*
+!cms/images/*/.gitkeep

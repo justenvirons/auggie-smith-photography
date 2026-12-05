@@ -169,26 +169,16 @@ ls /srv/auggie-smith-photography/_site
 
 ## Step 10 — Configure Shiny Server
 
-``` bash
-sudo nano /etc/shiny-server/shiny-server.conf
-```
-
-Replace the contents with:
-
-``` nginx
-run_as shiny;
-
-server {
-  listen 3838;
-
-  location /cms {
-    app_dir /srv/auggie-smith-photography/cms;
-    log_dir /var/log/shiny-server;
-  }
-}
-```
+One Shiny Server runs both CMS apps (this one at `/cms` and the
+Auggie Smith Designs shop CMS at `/designs-cms`). The complete config
+lives in the designs repository as
+[`deploy/shiny-server.conf`](https://github.com/justenvirons/auggie-smith-designs/blob/main/deploy/shiny-server.conf).
+It binds Shiny Server to `127.0.0.1`, so the apps are only reachable
+through nginx (HTTPS), not on port 3838 directly.
 
 ``` bash
+sudo cp /etc/shiny-server/shiny-server.conf /etc/shiny-server/shiny-server.conf.bak
+sudo cp /srv/auggie-smith-designs/deploy/shiny-server.conf /etc/shiny-server/shiny-server.conf
 sudo systemctl restart shiny-server
 sudo systemctl status shiny-server
 ```
@@ -281,13 +271,23 @@ Open a browser and confirm:
 
 ## CMS Credentials
 
-Default credentials (override by setting environment variables
-`CMS_USER` and `CMS_PASS` on the server):
+The CMS reads its login from the `shiny` user's R environment file,
+`/home/shiny/.Renviron` (shared with the designs shop CMS):
 
-| Field    | Default      |
-|----------|--------------|
-| Username | `admin`      |
-| Password | `auggie2026` |
+``` bash
+sudo -u shiny nano /home/shiny/.Renviron
+```
+
+``` bash
+CMS_USER=...
+CMS_PASS=...            # long and unique
+```
+
+``` bash
+sudo chown shiny:shiny /home/shiny/.Renviron
+sudo chmod 600 /home/shiny/.Renviron
+sudo systemctl restart shiny-server
+```
 
 ------------------------------------------------------------------------
 
@@ -302,24 +302,39 @@ Default credentials (override by setting environment variables
 
 ## Updating Site Code
 
-When changes are pushed to GitHub, pull and re-render on the server:
+Every push to `main` (including merging a pull request) runs
+`.github/workflows/deploy.yml`. It connects over SSH as the restricted
+`deploy` user, whose key can only run
+`/usr/local/sbin/deploy-auggie-smith-photography`, which pulls and
+re-renders the site. Follow a run under the repository's **Actions**
+tab, or start one by hand with **Run workflow**.
+
+The CMS content (`cms/data/photos.json` and the uploaded images in
+`cms/images/`) is not in git, so a deploy never touches it. Back those
+up together.
+
+Setup, once:
+
+1.  On the server, the `deploy` user's `~/.ssh/authorized_keys` entry
+    is locked to that script with
+    `command="/usr/local/sbin/deploy-auggie-smith-photography",restrict`.
+2.  In GitHub: **Settings → Secrets and variables → Actions → New
+    repository secret**, name `DEPLOY_SSH_KEY`, value the private key
+    that matches that entry.
+3.  If the server's SSH host key ever changes, update the
+    `known_hosts` line in the workflow (`ssh-keyscan -t ed25519
+    195.88.24.132`).
+
+If a render produces unexpected results, clear the Quarto cache and
+render by hand:
 
 ``` bash
-cd /srv/auggie-smith-photography
-sudo rm -rf _freeze .quarto
-sudo -u shiny quarto render 2>&1 | tee /tmp/render.log
-cat /tmp/render.log
-```
-
-If the render produces unexpected results, clear the Quarto cache first:
-
-```bash
 cd /srv/auggie-smith-photography
 sudo rm -rf _freeze .quarto
 sudo -u shiny quarto render
 ```
 
----
+------------------------------------------------------------------------
 
 ## Automatic Security Updates
 

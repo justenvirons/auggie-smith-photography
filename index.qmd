@@ -56,3 +56,13 @@ featured_grid(featured_photos)
 #| label: featured-cta
 cta_block("See Full Portfolio", "portfolio.html")
 ```
+
+```{r}
+#| label: designs-link
+tags$div(
+  class = "crosslink",
+  tags$p("Some of these photographs become handmade pieces."),
+  tags$a(href = "https://auggie-smith-designs.com", class = "btn-photo btn-photo-muted",
+         "Visit Auggie Smith Designs")
+)
+```

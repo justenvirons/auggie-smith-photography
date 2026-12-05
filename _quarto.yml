@@ -23,12 +23,15 @@ website:
       - href: contact.qmd
         text: Contact
     right:
+      - text: Designs
+        href: "https://auggie-smith-designs.com"
+        aria-label: Auggie Smith Designs
       - icon: instagram
         href: "https://www.instagram.com/auggie_smithphotography"
         aria-label: Instagram
   page-footer:
     background: dark
-    center: "© 2026 Auggie Smith Photography &nbsp;·&nbsp; All Rights Reserved"
+    center: "© 2026 Auggie Smith Photography &nbsp;·&nbsp; All Rights Reserved &nbsp;·&nbsp; <a href='https://auggie-smith-designs.com'>Auggie Smith Designs</a>"
 
 execute:
   echo: false

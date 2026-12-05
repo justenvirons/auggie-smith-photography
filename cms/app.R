@@ -74,11 +74,11 @@ fmt_mb <- function(bytes) sprintf("%.1f MB", bytes / 1024^2)
 #' animated) and small photos are left untouched. If the magick package is not
 #' installed, or anything fails, the original is kept.
 #'
-#' @return list(path, ext, optimized, before, after)
+#' @return list(path, ext, optimized, before, after, error)
 optimize_image <- function(path, ext) {
   before <- file.size(path)
   keep   <- list(path = path, ext = ext, optimized = FALSE,
-                 before = before, after = before)
+                 before = before, after = before, error = NULL)
   if (ext == "gif" || !requireNamespace("magick", quietly = TRUE)) return(keep)
 
   tryCatch({
@@ -105,9 +105,12 @@ optimize_image <- function(path, ext) {
 
     after <- file.size(out)
     if (is.na(after) || after >= before) return(keep)
-    list(path = out, ext = out_ext, optimized = TRUE, before = before, after = after)
+    list(path = out, ext = out_ext, optimized = TRUE, before = before, after = after,
+         error = NULL)
   }, error = function(e) {
+    # e.g. the server's ImageMagick limits (16K px per side, 128 MP) are exceeded
     message("Image optimization failed, keeping original: ", conditionMessage(e))
+    keep$error <- conditionMessage(e)
     keep
   })
 }
@@ -122,7 +125,7 @@ save_upload <- function(file_info, category) {
   dir.create(dest, showWarnings = FALSE, recursive = TRUE)
   file.copy(opt$path, file.path(dest, name), overwrite = TRUE)
   list(id = id, filename = name, optimized = opt$optimized,
-       before = opt$before, after = opt$after)
+       before = opt$before, after = opt$after, error = opt$error)
 }
 
 photo_src <- function(category, filename) paste0("photos/", category, "/", filename)
@@ -406,6 +409,18 @@ server <- function(input, output, session) {
     updateTextInput(session,    "upload_title", value = "")
     updateTextAreaInput(session, "upload_desc",  value = "")
     updateCheckboxInput(session, "upload_featured", value = FALSE)
+
+    if (!is.null(saved$error)) {
+      output$upload_msg <- renderUI(
+        div(class = "alert alert-warning mt-2 py-2 small",
+            tags$i(class = "fa-solid fa-triangle-exclamation"),
+            sprintf(paste(" “%s” was uploaded, but it was too large to resize automatically,",
+                          "so it was saved at full size (%s). For a faster site, shrink it",
+                          "to under %d px on its longest side and upload it again."),
+                    title, fmt_mb(saved$before), MAX_LONG_EDGE))
+      )
+      return()
+    }
 
     output$upload_msg <- renderUI(
       div(class = "alert alert-success mt-2 py-2 small",

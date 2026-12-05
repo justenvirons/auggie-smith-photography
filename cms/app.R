@@ -15,6 +15,18 @@ CATEGORIES <- c(
   "Architecture" = "architecture"
 )
 
+# ── Upload size limits ────────────────────────────────────────────────────────
+# Largest file the browser may send. Anything bigger is refused before it
+# reaches the app. nginx's client_max_body_size for /cms must be at least this.
+MAX_UPLOAD_MB <- 50
+options(shiny.maxRequestSize = MAX_UPLOAD_MB * 1024^2)
+
+# Photos larger than this (in MB or in pixels on the long edge) are resized and
+# re-compressed on upload, so the public site stays fast.
+OPTIMIZE_OVER_MB <- 2
+MAX_LONG_EDGE    <- 2560
+JPEG_QUALITY     <- 85
+
 CMS_USER <- Sys.getenv("CMS_USER", unset = "admin")
 CMS_PASS <- Sys.getenv("CMS_PASS", unset = "auggie2026")
 
@@ -52,14 +64,68 @@ write_photos <- function(photos) {
   write_json(photos, DATA_FILE, pretty = TRUE, auto_unbox = TRUE)
 }
 
+fmt_mb <- function(bytes) sprintf("%.1f MB", bytes / 1024^2)
+
+#' Shrink a photo that is too big for the web.
+#'
+#' Rotates it upright from its EXIF orientation, fits it inside MAX_LONG_EDGE,
+#' removes metadata (including any GPS location), and re-encodes it. Opaque
+#' images become JPEGs; images with transparency stay PNG. GIFs (which may be
+#' animated) and small photos are left untouched. If the magick package is not
+#' installed, or anything fails, the original is kept.
+#'
+#' @return list(path, ext, optimized, before, after, error)
+optimize_image <- function(path, ext) {
+  before <- file.size(path)
+  keep   <- list(path = path, ext = ext, optimized = FALSE,
+                 before = before, after = before, error = NULL)
+  if (ext == "gif" || !requireNamespace("magick", quietly = TRUE)) return(keep)
+
+  tryCatch({
+    img  <- magick::image_read(path)[1]
+    info <- magick::image_info(img)
+    too_big <- before > OPTIMIZE_OVER_MB * 1024^2 ||
+               max(info$width, info$height) > MAX_LONG_EDGE
+    if (!too_big) return(keep)
+
+    img <- magick::image_orient(img)
+    img <- magick::image_resize(img, sprintf("%dx%d>", MAX_LONG_EDGE, MAX_LONG_EDGE))
+    img <- magick::image_strip(img)
+
+    has_alpha <- ext %in% c("png", "webp") && isTRUE(info$matte)
+    out_ext   <- if (has_alpha) "png" else "jpg"
+    out       <- tempfile(fileext = paste0(".", out_ext))
+
+    if (has_alpha) {
+      magick::image_write(img, out, format = "png")
+    } else {
+      img <- magick::image_flatten(magick::image_background(img, "white"))
+      magick::image_write(img, out, format = "jpeg", quality = JPEG_QUALITY)
+    }
+
+    after <- file.size(out)
+    if (is.na(after) || after >= before) return(keep)
+    list(path = out, ext = out_ext, optimized = TRUE, before = before, after = after,
+         error = NULL)
+  }, error = function(e) {
+    # e.g. the server's ImageMagick limits (16K px per side, 128 MP) are exceeded
+    message("Image optimization failed, keeping original: ", conditionMessage(e))
+    keep$error <- conditionMessage(e)
+    keep
+  })
+}
+
 save_upload <- function(file_info, category) {
   ext  <- tolower(file_ext(file_info$name))
+  if (ext == "jpeg") ext <- "jpg"
+  opt  <- optimize_image(file_info$datapath, ext)
   id   <- paste0(format(Sys.time(), "%Y%m%d%H%M%S"), "-", sample(1000L:9999L, 1L))
-  name <- paste0(id, ".", ext)
+  name <- paste0(id, ".", opt$ext)
   dest <- file.path(IMG_DIR, category)
   dir.create(dest, showWarnings = FALSE, recursive = TRUE)
-  file.copy(file_info$datapath, file.path(dest, name), overwrite = TRUE)
-  list(id = id, filename = name)
+  file.copy(opt$path, file.path(dest, name), overwrite = TRUE)
+  list(id = id, filename = name, optimized = opt$optimized,
+       before = opt$before, after = opt$after, error = opt$error)
 }
 
 photo_src <- function(category, filename) paste0("photos/", category, "/", filename)
@@ -152,6 +218,9 @@ cms_page <- function() {
               fileInput("upload_file", "Select image",
                         accept = c("image/jpeg","image/png","image/webp","image/gif"),
                         placeholder = "JPG, PNG, WebP or GIF"),
+              p(class = "text-muted small mt-n2",
+                sprintf("Up to %d MB. Photos over %d MB or wider than %d px are resized automatically.",
+                        MAX_UPLOAD_MB, OPTIMIZE_OVER_MB, MAX_LONG_EDGE)),
               textInput("upload_title", "Title", placeholder = "e.g. Mountain Sunrise at Dawn"),
               selectInput("upload_category", "Category", choices = CATEGORIES),
               textAreaInput("upload_desc", "Description (optional)",
@@ -341,10 +410,24 @@ server <- function(input, output, session) {
     updateTextAreaInput(session, "upload_desc",  value = "")
     updateCheckboxInput(session, "upload_featured", value = FALSE)
 
+    if (!is.null(saved$error)) {
+      output$upload_msg <- renderUI(
+        div(class = "alert alert-warning mt-2 py-2 small",
+            tags$i(class = "fa-solid fa-triangle-exclamation"),
+            sprintf(paste(" “%s” was uploaded, but it was too large to resize automatically,",
+                          "so it was saved at full size (%s). For a faster site, shrink it",
+                          "to under %d px on its longest side and upload it again."),
+                    title, fmt_mb(saved$before), MAX_LONG_EDGE))
+      )
+      return()
+    }
+
     output$upload_msg <- renderUI(
       div(class = "alert alert-success mt-2 py-2 small",
           tags$i(class = "fa-solid fa-circle-check"),
-          sprintf(' “%s” uploaded successfully.', title))
+          sprintf(' “%s” uploaded successfully.', title),
+          if (isTRUE(saved$optimized))
+            sprintf(" Resized for the web: %s → %s.", fmt_mb(saved$before), fmt_mb(saved$after)))
     )
   })
 

@@ -349,6 +349,17 @@ h1, h2, h3, h4 {
   padding: 3rem 0 4rem;
 }
 
+.crosslink {
+  text-align: center;
+  padding: 4rem 1rem 5rem;
+}
+
+.crosslink p {
+  color: #777;
+  font-style: italic;
+  margin-bottom: 1.5rem;
+}
+
 /* ── Responsive ──────────────────────────────── */
 
 @media (max-width: 768px) {

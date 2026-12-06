@@ -272,7 +272,9 @@ Open a browser and confirm:
 ## CMS Credentials
 
 The CMS reads its login from the `shiny` user's R environment file,
-`/home/shiny/.Renviron` (shared with the designs shop CMS):
+`/home/shiny/.Renviron` (shared with the designs shop CMS). There is no
+default login: if `CMS_USER` or `CMS_PASS` is missing, every sign-in is
+refused.
 
 ``` bash
 sudo -u shiny nano /home/shiny/.Renviron

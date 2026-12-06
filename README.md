@@ -8,5 +8,7 @@ Large uploads are resized automatically.
   `.github/workflows/deploy.yml`.
 - **CMS content:** `cms/data/photos.json` and the uploaded images in `cms/images/`
   live only on the server and are not in git.
-- **CMS login:** read from `/home/shiny/.Renviron` on the server (`CMS_USER`, `CMS_PASS`).
+- **CMS login:** read from `/home/shiny/.Renviron` on the server (`CMS_USER`, `CMS_PASS`). There is no default login: with
+  nothing set, every sign-in is refused. To try it locally:
+  `cd cms && CMS_USER=me CMS_PASS=secret Rscript -e 'shiny::runApp()'`.
 - **Server setup:** see [`server-setup-guide.qmd`](server-setup-guide.qmd).

@@ -27,8 +27,11 @@ OPTIMIZE_OVER_MB <- 2
 MAX_LONG_EDGE    <- 2560
 JPEG_QUALITY     <- 85
 
-CMS_USER <- Sys.getenv("CMS_USER", unset = "admin")
-CMS_PASS <- Sys.getenv("CMS_PASS", unset = "auggie2026")
+# Login comes from CMS_USER / CMS_PASS (on the server: /home/shiny/.Renviron).
+# There is no built-in default login. If either is unset, every sign-in is refused.
+CMS_USER <- Sys.getenv("CMS_USER")
+CMS_PASS <- Sys.getenv("CMS_PASS")
+AUTH_CONFIGURED <- nzchar(CMS_USER) && nzchar(CMS_PASS)
 
 dir.create(IMG_DIR, showWarnings = FALSE, recursive = TRUE)
 addResourcePath("photos", IMG_DIR)
@@ -297,8 +300,16 @@ server <- function(input, output, session) {
 
   # ── Auth ───────────────────────────────────────────────────────────────────
   observeEvent(input$login_btn, {
-    if (trimws(input$login_user %||% "") == CMS_USER &&
-        (input$login_pass %||% "") == CMS_PASS) {
+    if (!AUTH_CONFIGURED) {
+      output$login_msg <- renderUI(
+        div(class = "alert alert-danger mt-2 py-2 small",
+            tags$i(class = "fa-solid fa-circle-xmark"),
+            " Sign-in is not set up yet. Add CMS_USER and CMS_PASS to the server's .Renviron.")
+      )
+      return()
+    }
+    if (identical(trimws(input$login_user %||% ""), CMS_USER) &&
+        identical(input$login_pass %||% "", CMS_PASS)) {
       logged_in(TRUE)
     } else {
       output$login_msg <- renderUI(

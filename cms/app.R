@@ -27,8 +27,18 @@ OPTIMIZE_OVER_MB <- 2
 MAX_LONG_EDGE    <- 2560
 JPEG_QUALITY     <- 85
 
-CMS_USER <- Sys.getenv("CMS_USER", unset = "admin")
-CMS_PASS <- Sys.getenv("CMS_PASS", unset = "auggie2026")
+# Login comes from CMS_USER / CMS_PASS in the shiny user's ~/.Renviron.
+# There is no built-in fallback password: without both, sign-in stays closed.
+CMS_USER <- Sys.getenv("CMS_USER")
+CMS_PASS <- Sys.getenv("CMS_PASS")
+AUTH_CONFIGURED <- nzchar(CMS_USER) && nzchar(CMS_PASS)
+
+# Brute-force guard, shared by every browser session of this app: after
+# MAX_FAILS wrong sign-ins within FAIL_WINDOW, sign-in pauses for everyone.
+MAX_FAILS   <- 8
+FAIL_WINDOW <- 15 * 60   # seconds
+auth_fails  <- new.env()
+auth_fails$times <- numeric()
 
 dir.create(IMG_DIR, showWarnings = FALSE, recursive = TRUE)
 addResourcePath("photos", IMG_DIR)
@@ -296,15 +306,34 @@ server <- function(input, output, session) {
   })
 
   # ── Auth ───────────────────────────────────────────────────────────────────
+  login_error <- function(icon, text) {
+    output$login_msg <- renderUI(
+      div(class = "alert alert-danger mt-2 py-2 small",
+          tags$i(class = paste0("fa-solid fa-", icon)), " ", text)
+    )
+  }
+
   observeEvent(input$login_btn, {
-    if (trimws(input$login_user %||% "") == CMS_USER &&
-        (input$login_pass %||% "") == CMS_PASS) {
+    now <- as.numeric(Sys.time())
+    auth_fails$times <- auth_fails$times[auth_fails$times > now - FAIL_WINDOW]
+
+    if (!AUTH_CONFIGURED) {
+      login_error("circle-xmark", "Sign-in is not set up on this server.")
+      return()
+    }
+    if (length(auth_fails$times) >= MAX_FAILS) {
+      login_error("lock", "Too many failed attempts. Try again in 15 minutes.")
+      return()
+    }
+
+    ok <- identical(trimws(input$login_user %||% ""), CMS_USER) &&
+          identical(input$login_pass %||% "", CMS_PASS)
+    if (ok) {
       logged_in(TRUE)
     } else {
-      output$login_msg <- renderUI(
-        div(class = "alert alert-danger mt-2 py-2 small",
-            tags$i(class = "fa-solid fa-circle-xmark"), " Invalid credentials.")
-      )
+      auth_fails$times <- c(auth_fails$times, now)
+      Sys.sleep(1)
+      login_error("circle-xmark", "Invalid credentials.")
     }
   })
 

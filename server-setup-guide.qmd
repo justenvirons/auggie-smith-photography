@@ -281,13 +281,12 @@ Open a browser and confirm:
 
 ## CMS Credentials
 
-Default credentials (override by setting environment variables
-`CMS_USER` and `CMS_PASS` on the server):
+There is no default login. Set `CMS_USER` and `CMS_PASS` in
+`/home/shiny/.Renviron` on the server (owned by `shiny`, mode 600), then
+restart Shiny Server. Until both are set, sign-in stays closed.
 
-| Field    | Default      |
-|----------|--------------|
-| Username | `admin`      |
-| Password | `auggie2026` |
+After 8 wrong sign-ins within 15 minutes the CMS pauses sign-in for 15
+minutes.
 
 ------------------------------------------------------------------------
 
